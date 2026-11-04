@@ -11,6 +11,11 @@ load_dotenv()
 TARGET_THREAD_ID = os.getenv("TARGET_THREAD_ID")
 TARGET_USER_ID = os.getenv("TARGET_USER_ID")
 
+# DEBUG - check which IDs the bot actually loaded
+print(f"[CONFIG] Target group: {TARGET_THREAD_ID!r}")
+print(f"[CONFIG] Target user: {TARGET_USER_ID!r}")
+
+
 
 if not TARGET_THREAD_ID:
     raise RuntimeError ( " Missing TARGET_THREAD_ID in .env")
@@ -31,6 +36,15 @@ client = Client(cookies_file_path="cookies/session.json")
 async def on_message(message: Message):
     global last_roast_at, is_generating
     
+    # DEBUG: Verify that Messenger events reach our handler
+    print(
+        f"[EVENT] Group: {message.thread_id} | "
+        f"Sender: {message.sender_id} | "
+        f"Type: {message.thread_type} | "
+        f"Has text: {bool((message.text or '').strip())}"
+    )
+
+    
     
     if message.thread_type != ThreadType.GROUP:
         return
@@ -41,6 +55,18 @@ async def on_message(message: Message):
 
     print(f"Group ID: {message.thread_id}")
     print(f"Sender ID: {message.sender_id}")
+      
+# DEBUG - check why the message passes or fails
+    print(
+    f"[DEBUG] Group matches: "
+    f"{str(message.thread_id) == TARGET_THREAD_ID}"
+    )
+
+    print(
+    f"[DEBUG] User matches: "
+    f"{str(message.sender_id) == TARGET_USER_ID}"
+    ) 
+
 
     if str(message.thread_id) != TARGET_THREAD_ID:
         return
