@@ -1,6 +1,8 @@
 
 from fbchat_muqit import Client, EventType, Message, ThreadType
 from ai_generator import generate_ai_roast
+from recap_generator import generate_recap  # NEW
+import traceback  # NEW
 import time 
 import os
 
@@ -40,55 +42,79 @@ client = Client(cookies_file_path="cookies/session.json")
 _original_thread_parser = client._parser.parse_thread_message
 
 
+
 def debug_thread_parser(payload):
-    print("[RECAP DEBUG] Inspecting Facebook response...")
+    print("[RECAP DEBUG] Parsing message history...")
 
-    print(f"[RECAP DEBUG] Response type: {type(payload).__name__}")
+    # Get the raw messages returned by Facebook
+    raw_messages = payload[0]["message_thread"]["messages"]["nodes"]
 
-    first = payload[0] if isinstance(payload, list) and payload else payload
+    parsed_messages = []
+    skipped_messages = 0
 
-    if isinstance(payload, list):
-        print(f"[RECAP DEBUG] Response items: {len(payload)}")
+    for raw in raw_messages:
 
-    print(f"[RECAP DEBUG] First item type: {type(first).__name__}")
+        # Ignore unexpected message structures
+        if not isinstance(raw, dict):
+            skipped_messages += 1
+            continue
 
-    if isinstance(first, dict):
-        print(f"[RECAP DEBUG] Top-level keys: {list(first.keys())}")
+        message_data = raw.get("message")
 
-        thread = first.get("message_thread")
-        print(f"[RECAP DEBUG] Thread type: {type(thread).__name__}")
+        # Some records do not contain a normal message body
+        if not isinstance(message_data, dict):
+            skipped_messages += 1
+            continue
 
-        if isinstance(thread, dict):
-            print(f"[RECAP DEBUG] Thread keys: {list(thread.keys())}")
+        text = message_data.get("text")
 
-            messages = thread.get("messages")
+        # Recap only needs non-empty text messages
+        if not isinstance(text, str) or not text.strip():
+            skipped_messages += 1
+            continue
 
-            if isinstance(messages, dict):
-                print(f"[RECAP DEBUG] Messages keys: {list(messages.keys())}")
+        # Ignore unsent messages
+        if raw.get("unsent_timestamp_precise") not in (None, "0", 0):
+            skipped_messages += 1
+            continue
 
-                nodes = messages.get("nodes")
+        sender = raw.get("message_sender") or {}
 
-                if isinstance(nodes, list):
-                    print(f"[RECAP DEBUG] Message count: {len(nodes)}")
-
-                    if nodes and isinstance(nodes[0], dict):
-                        print(
-                            f"[RECAP DEBUG] Message fields: "
-                            f"{list(nodes[0].keys())}"
-                        )
-
-    try:
-        return _original_thread_parser(payload)
-
-    except Exception as error:
-        print(
-            f"[RECAP PARSER ERROR] "
-            f"{type(error).__name__}: {error}"
+        sender_id = (
+            str(sender.get("id", "unknown"))
+            if isinstance(sender, dict)
+            else "unknown"
         )
-        raise
+
+        parsed_messages.append({
+            "id": raw.get("message_id"),
+            "sender_id": sender_id,
+            "text": text,
+            "timestamp": raw.get("timestamp_precise")
+        })
+
+    print(f"[RECAP DEBUG] Raw messages: {len(raw_messages)}")
+    print(f"[RECAP DEBUG] Parsed text messages: {len(parsed_messages)}")
+    print(f"[RECAP DEBUG] Skipped: {skipped_messages}")
+
+    return parsed_messages
 
 
-client._parser.parse_thread_message = debug_thread_parser
+
+
+# CHANGED: Install debug parser AFTER Facebook login
+@client.event(EventType.LISTENING)
+async def install_recap_debug():
+    global _original_thread_parser
+
+    # Save the original parser from the logged-in client
+    _original_thread_parser = client._parser.parse_thread_message
+
+    # Replace it with our debugging wrapper
+    client._parser.parse_thread_message = debug_thread_parser
+
+    print("[RECAP DEBUG] Parser successfully installed!")
+
 
 
 @client.event(EventType.MESSAGE)
@@ -133,21 +159,91 @@ async def on_message(message: Message):
     # Recap Command 
     text = (message.text or "").strip()
     
+    
+    # Recap Command
     if text.casefold() == "!recap":
-        print("[RECAP] command detected!")
-        try: 
+        print("[RECAP] Command detected!")
+
+        try:
+            # Step 1: Fetch message history
             messages = await client.fetch_thread_messages(
                 thread_id=str(message.thread_id),
-                message_limit=100
-            )# message limit = 100 for now lets try 100 messages recapped
-            print( f"[RECAP] fetched {len(messages or [])} messages"
+                message_limit=50
             )
+
+            if messages is None:
+                print("[RECAP] Failed to fetch history.")
+                return
+
+            if not messages:
+                print("[RECAP] No messages found.")
+                return
+
+            print(f"[RECAP] Fetched {len(messages)} text messages")
+
+            # Step 2: Generate AI summary
+            print("[RECAP] Generating AI summary...")
+
+            
+            # DEBUG: Verify the data passed to the recap generator
+            print(f"[RECAP DEBUG] Data type: {type(messages).__name__}")
+
+            if messages:
+                print(
+                    f"[RECAP DEBUG] First item type: "
+                    f"{type(messages[0]).__name__}"
+                )
+
+                if isinstance(messages[0], dict):
+                    print(
+                        f"[RECAP DEBUG] Available fields: "
+                        f"{list(messages[0].keys())}"
+                    )
+                    
+            thread_info = await client.fetch_thread_info([str(message.thread_id)])
+            if not thread_info:
+                print("[RECAP] could not fetch group names.")
+                return
+            
+            thread = thread_info[0]
+            
+            participant_names = {
+                str(user_id): nickname.strip()
+                for user_id, nickname in (
+                    thread.participants_nickname or {}
+                ).items()
+                if isinstance(nickname, str) and nickname.strip()
+            }
+
+            print(f"[RECAP] Loaded {len(participant_names)} nicknames")
+            summary = await generate_recap(
+                messages,
+                bot_id=client.uid,
+                names = participant_names
+            )
+
+            if not summary:
+                print("[RECAP] AI returned an empty summary.")
+                return
+
+            # Step 3: Send to Messenger
+            sent_id = await client.send_message(
+                text="📜 RECAP ENIEKA\n\n" + summary,
+                thread_id=message.thread_id
+            )
+
+            print(f"[RECAP] Sent message ID: {sent_id}")
+
+        
         except Exception as error:
-            print(f"[RECAP ERROR] {type(error).__name__}: {error}"
-            )
-            
-            
+            print(f"[RECAP ERROR] {type(error).__name__}: {error}")
+
+            # NEW: Show exact file and line where the error occurred
+            traceback.print_exc()
+
+
         return
+
         
         
     print(f"Message sender ID: {message.sender_id}")
