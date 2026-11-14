@@ -5,7 +5,8 @@ from recap_generator import generate_recap  # NEW
 import traceback  # NEW
 import time 
 import os
-
+import asyncio  # NEW: D&D history polling
+from list_manager import create_list, format_list, join_list, leave_list, delete_list, reset_list, group_lists
 from dotenv import load_dotenv
 
 
@@ -26,6 +27,31 @@ if not TARGET_THREAD_ID:
 if not TARGET_USER_ID:
     raise RuntimeError ( " Missing TARGET_USER_ID in .env")
 
+#Multiple group setting -(DND group)
+DND_THREAD_ID = os.getenv("DND_THREAD_ID")
+print(f"[CONFIG] DND Group ID: {DND_THREAD_ID!r}")
+
+GROUP_CONFIG = {
+    TARGET_THREAD_ID: {
+        "name": "Main Group",
+        "recap_style": "normal",
+        "roast_target": TARGET_USER_ID
+    }
+    
+    
+}
+if DND_THREAD_ID:
+    GROUP_CONFIG[DND_THREAD_ID] = {
+        "name": "DND Group",
+        "recap_style": "dnd",
+        "roast_target": None
+    }
+    
+
+DND_POLL_INTERVAL = 30  # NEW: D&D history check interval in seconds
+dnd_handled_command_ids = set()  # NEW: Prevent duplicate D&D recaps
+dnd_poll_task = None  # NEW: Keep a reference to the polling task
+recap_busy_groups = set()  # NEW: Prevent overlapping recaps in one group
 
 COOLDOWN_SECONDS = 30       
 
@@ -100,12 +126,138 @@ def debug_thread_parser(payload):
     return parsed_messages
 
 
+async def get_group_names(thread_id):
+    thread_info = await client.fetch_thread_info([thread_id])
+
+    if not thread_info:
+        return {}
+
+    thread = thread_info[0]
+
+    # Get Facebook names
+    names = {
+        str(user.id): (user.first_name or user.name)
+        for user in thread.all_participants
+        if user.first_name or user.name
+    }
+
+    # Prefer Messenger nicknames when available
+    for user_id, nickname in (thread.participants_nickname or {}).items():
+        if isinstance(nickname, str) and nickname.strip():
+            names[str(user_id)] = nickname.strip()
+
+    return names
+
+
+
+# NEW: Shared recap implementation for both groups.
+async def handle_recap(thread_id, group_config):
+    if thread_id in recap_busy_groups:
+        print(f"[RECAP] Already generating for {group_config['name']}; skipping.")
+        return
+
+    recap_busy_groups.add(thread_id)
+    try:
+        print(f"[RECAP] Starting for {group_config['name']} ({thread_id})")
+        messages = await client.fetch_thread_messages(
+            thread_id=thread_id,
+            message_limit=50
+        )
+        if messages is None:
+            print("[RECAP] Failed to fetch history.")
+            return
+        if not messages:
+            print("[RECAP] No messages found.")
+            return
+
+        print(f"[RECAP] Fetched {len(messages)} text messages")
+
+        thread_info = await client.fetch_thread_info([thread_id])
+        if not thread_info:
+            print("[RECAP] Could not fetch group nicknames.")
+            return
+
+        thread = thread_info[0]
+        participant_names = {
+            str(user_id): nickname.strip()
+            for user_id, nickname in (thread.participants_nickname or {}).items()
+            if isinstance(nickname, str) and nickname.strip()
+        }
+        print(f"[RECAP] Loaded {len(participant_names)} nicknames")
+
+        summary = await generate_recap(
+            messages,
+            bot_id=client.uid,
+            names=participant_names,
+            style=group_config["recap_style"]
+        )
+        if not summary:
+            print("[RECAP] AI returned an empty summary.")
+            return
+
+        sent_id = await client.send_message(
+            text="📜 RECAP ENIEKA\n\n" + summary,
+            thread_id=thread_id
+        )
+        print(f"[RECAP] Sent message ID: {sent_id}")
+    except Exception as error:
+        print(f"[RECAP ERROR] {type(error).__name__}: {error}")
+        traceback.print_exc()
+    finally:
+        recap_busy_groups.discard(thread_id)
+
+
+# NEW: Detect D&D commands via history when live MESSAGE events are missing.
+async def poll_dnd_recaps():
+    initialized = False
+    print("[DND POLL] Started")
+    while True:
+        try:
+            messages = await client.fetch_thread_messages(
+                thread_id=DND_THREAD_ID,
+                message_limit=50
+            )
+            if messages is None:
+                print("[DND POLL] History fetch failed; retrying next cycle")
+            elif messages:
+                command_messages = [
+                    m for m in messages
+                    if m.get("id")
+                    and (m.get("text") or "").strip().casefold() == "!recap"
+                    and str(m.get("sender_id")) != str(client.uid)
+                ]
+                current_ids = {str(m["id"]) for m in command_messages}
+
+                if not initialized:
+                    # Old !recap messages must never trigger recaps on bot restart.
+                    dnd_handled_command_ids.update(current_ids)
+                    initialized = True
+                    print(f"[DND POLL] Ready; ignored {len(current_ids)} old commands")
+                else:
+                    fresh = [
+                        m for m in command_messages
+                        if str(m["id"]) not in dnd_handled_command_ids
+                    ]
+                    # A burst of commands produces ONE recap, not message spam.
+                    dnd_handled_command_ids.update(current_ids)
+                    if fresh:
+                        print(f"[DND POLL] New !recap detected ({len(fresh)})")
+                        await handle_recap(
+                            DND_THREAD_ID, GROUP_CONFIG[DND_THREAD_ID]
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            print(f"[DND POLL ERROR] {type(error).__name__}: {error}")
+            traceback.print_exc()
+
+        await asyncio.sleep(DND_POLL_INTERVAL)
 
 
 # CHANGED: Install debug parser AFTER Facebook login
 @client.event(EventType.LISTENING)
 async def install_recap_debug():
-    global _original_thread_parser
+    global _original_thread_parser, dnd_poll_task
 
     # Save the original parser from the logged-in client
     _original_thread_parser = client._parser.parse_thread_message
@@ -114,6 +266,10 @@ async def install_recap_debug():
     client._parser.parse_thread_message = debug_thread_parser
 
     print("[RECAP DEBUG] Parser successfully installed!")
+
+    # NEW: Start D&D command detection after login and parser setup.
+    if DND_THREAD_ID and (dnd_poll_task is None or dnd_poll_task.done()):
+        dnd_poll_task = asyncio.create_task(poll_dnd_recaps())
 
 
 
@@ -141,116 +297,110 @@ async def on_message(message: Message):
     print(f"Group ID: {message.thread_id}")
     print(f"Sender ID: {message.sender_id}")
       
-# DEBUG - check why the message passes or fails
-    print(
-    f"[DEBUG] Group matches: "
-    f"{str(message.thread_id) == TARGET_THREAD_ID}"
-    )
-
-    print(
-    f"[DEBUG] User matches: "
-    f"{str(message.sender_id) == TARGET_USER_ID}"
-    ) 
-
-
-    if str(message.thread_id) != TARGET_THREAD_ID:
-        return
+    thread_id = str(message.thread_id)
+    group_config = GROUP_CONFIG.get(thread_id)
     
-    # Recap Command 
+    print(f"[GROUP DEBUG] Received thread ID: {thread_id!r}")
+    print(f"[GROUP DEBUG] DND thread ID: {DND_THREAD_ID!r}")
+    print(f"[GROUP DEBUG] Available groups: {list(GROUP_CONFIG.keys())}")
+
+    if group_config is None:
+        print("[GROUP DEBUG] UNKNOWN GROUP - skipping message!")
+        return
+
+    print(f"[GROUP] Active group: {group_config['name']}")
+    
+   
+    
+    
     text = (message.text or "").strip()
     
     
-    # Recap Command
-    if text.casefold() == "!recap":
-        print("[RECAP] Command detected!")
-
-        try:
-            # Step 1: Fetch message history
-            messages = await client.fetch_thread_messages(
-                thread_id=str(message.thread_id),
-                message_limit=50
-            )
-
-            if messages is None:
-                print("[RECAP] Failed to fetch history.")
-                return
-
-            if not messages:
-                print("[RECAP] No messages found.")
-                return
-
-            print(f"[RECAP] Fetched {len(messages)} text messages")
-
-            # Step 2: Generate AI summary
-            print("[RECAP] Generating AI summary...")
-
-            
-            # DEBUG: Verify the data passed to the recap generator
-            print(f"[RECAP DEBUG] Data type: {type(messages).__name__}")
-
-            if messages:
-                print(
-                    f"[RECAP DEBUG] First item type: "
-                    f"{type(messages[0]).__name__}"
-                )
-
-                if isinstance(messages[0], dict):
-                    print(
-                        f"[RECAP DEBUG] Available fields: "
-                        f"{list(messages[0].keys())}"
-                    )
-                    
-            thread_info = await client.fetch_thread_info([str(message.thread_id)])
-            if not thread_info:
-                print("[RECAP] could not fetch group names.")
-                return
-            
-            thread = thread_info[0]
-            
-            participant_names = {
-                str(user_id): nickname.strip()
-                for user_id, nickname in (
-                    thread.participants_nickname or {}
-                ).items()
-                if isinstance(nickname, str) and nickname.strip()
-            }
-
-            print(f"[RECAP] Loaded {len(participant_names)} nicknames")
-            summary = await generate_recap(
-                messages,
-                bot_id=client.uid,
-                names = participant_names
-            )
-
-            if not summary:
-                print("[RECAP] AI returned an empty summary.")
-                return
-
-            # Step 3: Send to Messenger
-            sent_id = await client.send_message(
-                text="📜 RECAP ENIEKA\n\n" + summary,
+    parts = text.split()
+    
+    if parts and parts[0].casefold() == "!lista":
+        
+        if len(parts)< 3 or not parts[-1].isdigit():
+            await client.send_message(
+                text="Użycie: !lista nazwa_listy> <maksymalna_liczba_osób>",
                 thread_id=message.thread_id
             )
-
-            print(f"[RECAP] Sent message ID: {sent_id}")
-
+            return
         
-        except Exception as error:
-            print(f"[RECAP ERROR] {type(error).__name__}: {error}")
+        list_name = " ".join(parts[1: -1])
+        capacity = int(parts[-1])
+        
+        result = create_list(thread_id, list_name, capacity)
+        
+        if result == "created":
+            response = format_list(thread_id, list_name)
+            
+        elif result == "already_exists":
+            response = f"Lista '{list_name}' już istnieje!"
+        else:
+            response = "Nieprawidłowa liczba miejsc!"
 
-            # NEW: Show exact file and line where the error occurred
-            traceback.print_exc()
+        await client.send_message(
+            text=response,
+            thread_id=thread_id
+        )
+        return    
+    
+    
+    
+    # JOIN LIST COMMAND
+    if text.casefold().startswith("ja ") and not text.casefold().startswith("ja jednak nie "):
 
+        list_name = text[3:].strip()
 
+        if list_name in group_lists.get(thread_id, {}):
+
+            result = join_list(
+                thread_id,
+                list_name,
+                str(message.sender_id)
+            )
+
+            if result == "joined":
+                names = await get_group_names(thread_id)
+                response = format_list(thread_id, list_name, names)
+
+            elif result == "already_joined":
+                response = "Jesteś już zapisany na tę listę!"
+
+            elif result == "list_full":
+                response = f"Lista '{list_name}' jest pełna!"
+
+            else:
+                return
+
+            await client.send_message(
+                text=response,
+                thread_id=message.thread_id
+            )
+            return
+
+    
+    
+    # CHANGED: Both MQTT and D&D polling use the same recap function.
+    if text.casefold() == "!recap":
+        if thread_id == DND_THREAD_ID and getattr(message, "id", None):
+            command_id = str(message.id)
+            if command_id in dnd_handled_command_ids:
+                return
+            dnd_handled_command_ids.add(command_id)
+
+        await handle_recap(thread_id, group_config)
         return
 
-        
-        
     print(f"Message sender ID: {message.sender_id}")
-    if str(message.sender_id) != TARGET_USER_ID:
+    roast_target = group_config["roast_target"]
+    if roast_target is None:
+        return
+    
+    if str(message.sender_id) != roast_target:
         return
 
-    print("TARGET USER DETECTED")
     
     
     text = (message.text or "").strip()
