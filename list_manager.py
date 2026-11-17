@@ -113,3 +113,30 @@ def format_list(group_id, list_name, names=None):
 
 
 
+def list_all_lists(group_id):
+    active_lists = group_lists.get(group_id, {})
+
+    if not active_lists:
+        return "Nie ma obecnie żadnych aktywnych list!"
+
+    lines = ["📋 AKTYWNE LISTY", ""]
+
+    for name, list_data in active_lists.items():
+        occupied = len(list_data["slots"])
+        capacity = list_data["capacity"]
+
+        lines.append(f"• {name} ({occupied}/{capacity})")
+
+    return "\n".join(lines)
+
+
+
+def show_list(group_id, list_name, names=None):
+    if not list_name:
+        return "Użycie: !show_list <nazwa_listy>"
+
+    if list_name not in group_lists.get(group_id, {}):
+        return f"Lista '{list_name}' nie istnieje!"
+
+    return format_list(group_id, list_name, names)
+

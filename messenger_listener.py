@@ -6,7 +6,7 @@ import traceback  # NEW
 import time 
 import os
 import asyncio  # NEW: D&D history polling
-from list_manager import create_list, format_list, join_list, leave_list, delete_list, reset_list, group_lists
+from list_manager import create_list, format_list, join_list, leave_list, delete_list, reset_list, group_lists, list_all_lists, show_list
 from dotenv import load_dotenv
 
 
@@ -347,8 +347,106 @@ async def on_message(message: Message):
         return    
     
     
+    # LEAVE LIST COMMAND
+    if text.casefold().startswith("ja jednak nie "):
+
+        list_name = text[len("ja jednak nie "):].strip()
+
+        if list_name in group_lists.get(thread_id, {}):
+
+            result = leave_list(
+                thread_id,
+                list_name,
+                str(message.sender_id)
+            )
+
+            if result == "removed":
+                names = await get_group_names(thread_id)
+                response = format_list(thread_id, list_name, names)
+
+            elif result == "not_registered":
+                response = "Nie jesteś zapisany na tę listę!"
+
+            else:
+                return
+
+            await client.send_message(
+                text=response,
+                thread_id=message.thread_id
+            )
+            return
+
+
+
+    # RESET LIST COMMAND
+    if text.casefold().startswith("!reset "):
+        list_name = text[len("!reset "):].strip()
+
+        result = reset_list(thread_id, list_name)
+
+        if result == "reset":
+            response = format_list(thread_id, list_name)
+        else:
+            response = f"Lista '{list_name}' nie istnieje!"
+
+        await client.send_message(
+            text=response,
+            thread_id=message.thread_id
+        )
+        return
     
-    # JOIN LIST COMMAND
+    
+    # SHOW ALL LISTS COMMAND
+    if text.casefold() == "!lists":
+        response = list_all_lists(thread_id)
+
+        await client.send_message(
+            text=response,
+            thread_id=message.thread_id
+        )
+        return
+    
+    
+    # SHOW SPECIFIC LIST COMMAND
+    if parts and parts[0].casefold() == "!show_list":
+        list_name = " ".join(parts[1:])
+
+        names = {}
+        if list_name in group_lists.get(thread_id, {}):
+            names = await get_group_names(thread_id)
+
+        response = show_list(thread_id, list_name, names)
+
+        await client.send_message(
+            text=response,
+            thread_id=message.thread_id
+        )
+        return
+
+
+
+
+
+    # DELETE LIST COMMAND
+    if text.casefold().startswith("!delete "):
+        list_name = text[len("!delete "):].strip()
+
+        result = delete_list(thread_id, list_name)
+
+        if result == "deleted":
+            response = f"🗑️ Lista '{list_name}' została usunięta!"
+        else:
+            response = f"Lista '{list_name}' nie istnieje!"
+
+        await client.send_message(
+            text=response,
+            thread_id=message.thread_id
+        )
+        return
+
+    
+    
+    
     if text.casefold().startswith("ja ") and not text.casefold().startswith("ja jednak nie "):
 
         list_name = text[3:].strip()
